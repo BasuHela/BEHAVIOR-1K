@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import sys
 import traceback
 from omnigibson.utils.profiling_utils import Profiler
 
@@ -21,8 +22,8 @@ from omnigibson.objects.light_object import LightObject
 from omnigibson.physics_backends import PHYSICS_BACKENDS
 from omnigibson.render_backends import RENDER_BACKENDS, SUPPORTED_BACKEND_COMBINATIONS
 from omnigibson.objects.usd_object import USDObject
-from omnigibson.prims import XFormPrim
-from omnigibson.prims.material_prim import MaterialPrim
+from omnigibson.usd.geometry import remove_prim_or_mesh
+from omnigibson.usd.transform import AuthoredFrame, editable_frame, import_frame, remove_frame
 from omnigibson.scenes import Scene
 from omnigibson.sensors.tiled_sensor import TiledVisionSensor
 from omnigibson.sensors.vision_sensor import VisionSensor
@@ -203,6 +204,7 @@ def _launch_simulator(*args, **kwargs):
             self._deferred_usd_guard_error = None
             self._usd_guard_enabled = False
             self._usd_guard_listener = None
+            self._usd_revision = 0
 
             # Create the render backend first.
             physics_backend_cls = PHYSICS_BACKENDS[gm.PHYSICS_BACKEND]
@@ -509,8 +511,7 @@ def _launch_simulator(*args, **kwargs):
                 visible=floor_plane_visible,
                 color=floor_plane_color,
             )
-            self._floor_plane = XFormPrim(relative_prim_path=ground_plane_relative_path, name="ground_plane")
-            self._floor_plane.load(None)
+            self._floor_plane = import_frame(None, ground_plane_relative_path, "ground_plane")
 
             # Assign floors category to the floor plane
             add_semantic_label(prim=self._floor_plane.prim, label="floors")
@@ -787,13 +788,12 @@ def _launch_simulator(*args, **kwargs):
             Remove a prim from the simulator.
 
             Args:
-                prim (BasePrim): a prim to remove
+                prim (BasePrim or ImportedMesh): stage handle or unpublished geometry to remove
             """
             # [omni.physx.tensors.plugin] prim '[prim_path]' was deleted while being used by a shape in a tensor view
             # class. The physics.tensors simulationView was invalidated.
             with suppress_omni_log(channels=["omni.physx.tensors.plugin"]):
-                # Remove prim
-                prim.remove()
+                remove_prim_or_mesh(prim)
 
             # Update all handles that are now broken because prims have changed
             self.update_handles()
@@ -1447,6 +1447,11 @@ def _launch_simulator(*args, **kwargs):
                 if self.usdrt_stage is not None:
                     self.usdrt_stage.SynchronizeToFabric()
 
+        @property
+        def usd_revision(self):
+            """Revision of the composed stage, or None while change tracking is disabled."""
+            return self._usd_revision if self._usd_guard_enabled else None
+
         def _enable_usd_guard(self):
             """Enable the guard that detects USD edits outside editing_usd() context."""
             if self._usd_guard_enabled:
@@ -1454,6 +1459,7 @@ def _launch_simulator(*args, **kwargs):
             self._usd_guard_listener = lazy.pxr.Tf.Notice.Register(
                 lazy.pxr.Usd.Notice.ObjectsChanged, self._on_usd_objects_changed, self.stage
             )
+            self._usd_revision += 1
             self._usd_guard_enabled = True
 
         def _disable_usd_guard(self):
@@ -1468,6 +1474,8 @@ def _launch_simulator(*args, **kwargs):
 
         def _on_usd_objects_changed(self, notice, stage):
             """Callback fired by Tf.Notice when USD objects change. Crashes if outside editing_usd()."""
+            # Authored values may change during an authorized edit or restore too.
+            self._usd_revision += 1
             if not self._usd_guard_enabled or self._editing_usd or self._in_sim_lifecycle > 0:
                 return
 
@@ -1655,7 +1663,14 @@ def _launch_simulator(*args, **kwargs):
             return get_prim_at_path(prim_path="/World")
 
         @property
+        def floor_plane_path(self):
+            """Global path for contact and collision queries, independent of the editable handle."""
+            return None if self._floor_plane is None else self._floor_plane.prim_path
+
+        @property
         def floor_plane(self):
+            if isinstance(self._floor_plane, AuthoredFrame):
+                self._floor_plane = editable_frame(self._floor_plane, None, "ground_plane", initialized=False)
             return self._floor_plane
 
         @property
@@ -1792,7 +1807,7 @@ def _launch_simulator(*args, **kwargs):
                 self._skybox.remove()
 
             if self._floor_plane is not None:
-                self._floor_plane.remove()
+                remove_frame(self._floor_plane)
 
             if self._viewer_camera is not None:
                 self._viewer_camera.remove()
@@ -1805,8 +1820,10 @@ def _launch_simulator(*args, **kwargs):
                 if issubclass(state, TensorizedState):
                     state.global_initialize()
 
-            # Clear all materials
-            MaterialPrim.clear()
+            # Headless scenes can finish without importing any material classes.
+            material = sys.modules.get("omnigibson.usd.material")
+            if material is not None:
+                material.MaterialPrim.clear()
 
             # Clear uniquely named items and other internal states
             clear_python_utils()
