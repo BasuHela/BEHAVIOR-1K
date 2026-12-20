@@ -76,6 +76,24 @@ def test_save_restore_full(env, breakfast_table):
     assert og.sim.scenes[0].object_registry("name", "breakfast_table") is not None
 
 
+def test_restore_fluid_particles_from_json(env, tmp_path):
+    """JSON restores local poses on the host even when the scene transform lives on the GPU."""
+    water = env.scene.get_system("water")
+    water.generate_particles(positions=th.tensor([[0.0, 0.0, 0.5], [0.1, 0.0, 0.55]]))
+    positions = water.get_particles_position_orientation()[0].clone()
+    velocities = water.default_particle_instancer.particle_velocities.clone()
+    path = str(tmp_path / "water.json")
+    assert og.sim is not None
+    og.sim.save([path])
+
+    og.clear()
+    assert og.sim is not None
+    og.sim.restore([path])
+    restored = og.sim.scenes[0].get_system("water")
+    assert th.equal(restored.get_particles_position_orientation()[0], positions)
+    assert th.equal(restored.default_particle_instancer.particle_velocities, velocities)
+
+
 def test_dump_load_fluid_particles(env):
     water = env.scene.get_system("water")
     water.generate_particles(positions=th.tensor([[0.0, 0.0, 0.5], [0.1, 0.0, 0.5]]))
