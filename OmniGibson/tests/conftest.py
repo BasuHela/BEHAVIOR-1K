@@ -28,6 +28,21 @@ from utils import MULTI_ENV_ROBOTS  # noqa: E402  (after the backend override, w
 
 
 @pytest.fixture
+def usd_sim(monkeypatch):
+    """Use a private USD stage without launching a simulator."""
+    from usd_test_utils import make_usd_simulator
+
+    return make_usd_simulator(monkeypatch)
+
+
+@pytest.fixture
+def usd_link(monkeypatch, usd_sim):
+    from usd_test_utils import make_rigid_link
+
+    return make_rigid_link(monkeypatch, usd_sim)
+
+
+@pytest.fixture
 def stopped_env():
     if og.sim is None:
         gm.ENABLE_OBJECT_STATES = True

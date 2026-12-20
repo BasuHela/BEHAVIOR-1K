@@ -1,21 +1,20 @@
-from omnigibson.prims.cloth_prim import ClothPrim
-from omnigibson.prims.entity_prim import EntityPrim
-from omnigibson.prims.geom_prim import GeomPrim
-from omnigibson.prims.joint_prim import JointPrim
-from omnigibson.prims.prim_base import BasePrim
-from omnigibson.prims.rigid_prim import RigidPrim
-from omnigibson.prims.rigid_dynamic_prim import RigidDynamicPrim
-from omnigibson.prims.rigid_kinematic_prim import RigidKinematicPrim
-from omnigibson.prims.xform_prim import XFormPrim
+"""Legacy API. Importing one compatibility class must not construct the entire class hierarchy."""
 
-__all__ = [
-    "BasePrim",
-    "ClothPrim",
-    "EntityPrim",
-    "GeomPrim",
-    "JointPrim",
-    "RigidPrim",
-    "RigidDynamicPrim",
-    "RigidKinematicPrim",
-    "XFormPrim",
-]
+from importlib import import_module
+
+from omnigibson.usd.records import PRIM_CLASSES
+
+_MODULES = {name: public for name, (public, _) in PRIM_CLASSES.items()}
+
+__all__ = list(_MODULES)
+
+
+def __getattr__(name):
+    # These modules used to be imported as a side effect of loading USDObject.
+    if name in _MODULES.values():
+        return import_module(f"{__name__}.{name}")
+    if name not in _MODULES:
+        raise AttributeError(name)
+    cls = getattr(import_module(f"{__name__}.{_MODULES[name]}"), name)
+    globals()[name] = cls
+    return cls
