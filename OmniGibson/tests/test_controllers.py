@@ -483,6 +483,60 @@ def test_two_fetch_reload_reuses_slots():
     og.clear()
 
 
+def test_readded_fetch_owns_the_reused_controller_slots():
+    """Keep one Fetch live while replacing its peer at the same path."""
+    import os
+
+    from omnigibson.controllers.controller_base import BaseController
+    from omnigibson.utils.python_utils import create_object_from_init_info
+
+    if gm.PHYSICS_BACKEND != "newton" or gm.RENDER_BACKEND != "none":
+        pytest.skip("Headless Newton controller ownership")
+
+    env = _make_two_fetch_env()
+    try:
+        sim = og.sim
+        assert sim is not None
+        peer, old = env.scene.robots
+        peer_slots, old_slots = dict(peer.controllers), dict(old.controllers)
+        assert old_slots and set(peer_slots) == set(old_slots)
+        for name, (group, index) in old_slots.items():
+            assert peer_slots[name][0] == group and peer_slots[name][1] != index
+
+        saved = old.get_init_info()
+        sim.stop()
+        env.scene.remove_object(old)
+        current = create_object_from_init_info(saved)
+        env.scene.add_object(current)
+        sim.play()
+        assert current.initialized and current is not old and current.prim_path == old.prim_path
+        assert current.controllers == old_slots and peer.controllers == peer_slots
+        _stabilize_and_reset(env.scene.robots)
+
+        if os.environ.get("OMNIGIBSON_NEWTON_NATIVE_ASSETS") == "1":
+            assert not old.is_valid() and current.is_valid()
+            before = sim.dump_state(serialized=True).contiguous().clone()
+            with pytest.raises(ValueError, match="Detached Newton entity"):
+                old.apply_action(th.ones(current.action_dim))
+            with pytest.raises(ValueError, match="Detached Newton entity"):
+                old.control_enabled = False
+            with pytest.raises(ValueError, match="Detached Newton entity"):
+                old.reload_controllers()
+            with pytest.raises(ValueError, match="Detached Newton entity"):
+                old.remove()
+            after = sim.dump_state(serialized=True).contiguous()
+            assert th.equal(before.view(th.uint8), after.view(th.uint8))
+
+        for group, index in old_slots.values():
+            controller = ControllerView._controller_groups[group]
+            assert isinstance(controller, BaseController)
+            assert controller.n_members == 2 and not any(controller._unregistered_controllers)
+            assert controller._control_enabled[index]
+        env.step({r.name: th.zeros(r.action_dim) for r in (peer, current)})
+    finally:
+        og.clear()
+
+
 def test_shared_group_disable_one_member():
     """
     Verify per-member control masking inside a shared controller group.

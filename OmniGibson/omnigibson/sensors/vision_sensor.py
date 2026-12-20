@@ -595,7 +595,7 @@ class VisionSensor(BaseSensor):
                 # Instance Segmentation
                 if not id:
                     # Case 1: This is the ground plane
-                    if og.sim.floor_plane is not None and value == og.sim.floor_plane.prim_path:
+                    if value == og.require_simulator().floor_plane_path:
                         value = "groundPlane"
                     else:
                         # Case 2: Check if this is an object, e.g. '/World/scene_0/breakfast_table', '/World/scene_0/dishtowel'
@@ -777,8 +777,9 @@ class VisionSensor(BaseSensor):
             self._annotators[modality] = None
 
     def remove(self):
-        # Remove from global sensors dictionary
-        self.SENSORS.pop(self.prim_path, None)
+        # A new scene or a re-added camera can already own the same path.
+        if self.SENSORS.get(self.prim_path) is self:
+            self.SENSORS.pop(self.prim_path)
 
         # Remove all modalities
         for modality in tuple(self.modalities):

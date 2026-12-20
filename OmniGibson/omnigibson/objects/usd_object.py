@@ -5,7 +5,7 @@ from abc import ABCMeta
 from collections import defaultdict
 from collections.abc import Iterable
 from functools import cached_property
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch as th
 from omnigibson.utils.bddl_utils import get_knowledge_base
@@ -30,14 +30,16 @@ from omnigibson.object_states.factory import (
 from omnigibson.object_states.heat_source_or_sink import HeatSourceOrSink
 from omnigibson.object_states.object_state_base import REGISTERED_OBJECT_STATES
 from omnigibson.object_states.on_fire import OnFire
-from omnigibson.prims.entity_prim import EntityPrim
-from omnigibson.prims.geom_prim import GeomPrim
-from omnigibson.prims.rigid_dynamic_prim import RigidDynamicPrim
+from omnigibson.usd.geometry import set_mesh_physics_material
+from omnigibson.usd.stage import set_prim_attribute, set_prim_visibility
+from omnigibson.usd.transform import AuthoredFrame, import_frame
+from omnigibson.entities.dynamic import DynamicBodyAPI
 from omnigibson.utils.asset_utils import decrypt_file
 from omnigibson.utils.constants import EmitterType, PrimType
 from omnigibson.utils.python_utils import Registerable, classproperty, extract_class_init_kwargs_from_dict, get_uuid
 from omnigibson.utils.ui_utils import create_module_logger
 from omnigibson.utils.usd_utils import (
+    PhysicsMaterial,
     absolute_prim_path_to_scene_relative,
     add_asset_to_stage,
     compute_kinematic_only,
@@ -46,6 +48,16 @@ from omnigibson.utils.usd_utils import (
     find_joint_prims,
 )
 from omnigibson.utils.vision_utils import add_semantic_label
+
+# Base classes are fixed when importing OmniGibson. Check the actual
+# backend on load, after the application has configured its macros.
+from omnigibson.usd import NATIVE_ASSETS as _NATIVE_ASSETS
+
+if TYPE_CHECKING or _NATIVE_ASSETS:
+    from omnigibson.objects.newton_entity import NewtonEntity as _EntityBase
+else:
+    from omnigibson.usd.legacy import EntityPrim as _EntityBase
+
 
 # Global dicts that will contain mappings
 REGISTERED_OBJECTS = dict()
@@ -86,7 +98,7 @@ def _as_key(value):
     return tuple(th.as_tensor(value).detach().cpu().double().flatten().tolist())
 
 
-class USDObject(EntityPrim, Registerable, metaclass=ABCMeta):
+class USDObject(_EntityBase, Registerable, metaclass=ABCMeta):
     """
     USDObject is the interface that all OmniGibson objects must implement.
     Objects are instantiated from a USD file and can be composed of one or more links and joints.
@@ -132,10 +144,8 @@ class USDObject(EntityPrim, Registerable, metaclass=ABCMeta):
                 are satisfied (see usd_object.py post_load function), else False.
             self_collisions (bool): Whether to enable self collisions for this object
             prim_type (PrimType): Which type of prim the object is, Valid options are: {PrimType.RIGID, PrimType.CLOTH}
-            link_physics_materials (None or dict): If specified, dictionary mapping link name to kwargs used to generate
-                a specific physical material for that link's collision meshes, where the kwargs are arguments directly
-                passed into the isaacsim.core.api.materials.physics_material.PhysicsMaterial constructor, e.g.: "static_friction",
-                "dynamic_friction", and "restitution"
+            link_physics_materials (None or dict): Maps link names to collision material parameters.
+                Each entry can specify "static_friction", "dynamic_friction", and "restitution".
             load_config (None or dict): If specified, should contain keyword-mapped values that are relevant for
                 loading this prim at runtime.
             abilities (None or dict): If specified, manually adds specific object states to this object. It should be
@@ -337,39 +347,13 @@ class USDObject(EntityPrim, Registerable, metaclass=ABCMeta):
         """
         pass
 
-    def _preapply_articulation_root(self, usd_path):
-        """
-        Opens @usd_path with the pxr library, strips any existing ArticulationRootAPI, determines the correct prim to
-        carry it, applies it there, and returns a path to the modified USD written to a temp file.
-        """
-        stage = lazy.pxr.Usd.Stage.Open(usd_path)
-        default_prim = stage.GetDefaultPrim()
+    @staticmethod
+    def _source_topology(default_prim):
+        if _NATIVE_ASSETS:
+            from og_newton_runtime.assets import read_topology
 
-        # Apply any asset-specific hotfixes first, so that the joint / link counting below sees the final structure
-        self._apply_usd_hotfixes(stage, default_prim)
-
-        for p in stage.Traverse():
-            p.RemoveAPI(lazy.pxr.UsdPhysics.ArticulationRootAPI)
-            og.sim.physics_backend.strip_articulation_schemas(p)
-
-        n_joints, n_fixed_joints, has_attachment = count_joints(default_prim)
-
-        scale = self._get_preapply_scale(default_prim)
-        # Only persist scale to _load_config if the user already provided one, or if a non-trivial
-        # scale was derived (e.g. from bounding_box).  Avoid overwriting None with the default
-        # ones(3) so that PrimitiveObjects using radius/height/size are not affected.
-        if self._load_config.get("scale", None) is not None or not th.allclose(scale, th.ones_like(scale)):
-            self._load_config["scale"] = scale
-
-        kinematic_only = compute_kinematic_only(
-            self.fixed_base,
-            scale,
-            n_joints,
-            n_fixed_joints,
-            self._load_config.get("kinematic_only", None),
-            has_attachment,
-        )
-        self._load_config["kinematic_only"] = kinematic_only
+            topology = read_topology(default_prim, source=True)
+            return topology.movable, topology.fixed, topology.has_attachment, default_prim.GetChild(topology.root)
 
         # Find root link: the Xform child that is not body1 of any joint that also has a body0.
         # Joints can live anywhere under default_prim (recent Isaac Sim exports place them in a flat
@@ -390,6 +374,42 @@ class USDObject(EntityPrim, Registerable, metaclass=ABCMeta):
             f"but found none/multiple instead: {valid_roots}"
         )
         root_link = default_prim.GetPrimAtPath(valid_roots[0])
+
+        return (*count_joints(default_prim), root_link)
+
+    def _preapply_articulation_root(self, usd_path):
+        """
+        Opens @usd_path with the pxr library, strips any existing ArticulationRootAPI, determines the correct prim to
+        carry it, applies it there, and returns a path to the modified USD written to a temp file.
+        """
+        stage = lazy.pxr.Usd.Stage.Open(usd_path)
+        default_prim = stage.GetDefaultPrim()
+
+        # Apply any asset-specific hotfixes first, so that the joint / link counting below sees the final structure
+        self._apply_usd_hotfixes(stage, default_prim)
+
+        for p in stage.Traverse():
+            p.RemoveAPI(lazy.pxr.UsdPhysics.ArticulationRootAPI)
+            og.sim.physics_backend.strip_articulation_schemas(p)
+
+        n_joints, n_fixed_joints, has_attachment, root_link = self._source_topology(default_prim)
+
+        scale = self._get_preapply_scale(default_prim)
+        # Only persist scale to _load_config if the user already provided one, or if a non-trivial
+        # scale was derived (e.g. from bounding_box).  Avoid overwriting None with the default
+        # ones(3) so that PrimitiveObjects using radius/height/size are not affected.
+        if self._load_config.get("scale", None) is not None or not th.allclose(scale, th.ones_like(scale)):
+            self._load_config["scale"] = scale
+
+        kinematic_only = compute_kinematic_only(
+            self.fixed_base,
+            scale,
+            n_joints,
+            n_fixed_joints,
+            self._load_config.get("kinematic_only", None),
+            has_attachment,
+        )
+        self._load_config["kinematic_only"] = kinematic_only
 
         if self.fixed_base and not kinematic_only:
             create_joint(
@@ -465,6 +485,7 @@ class USDObject(EntityPrim, Registerable, metaclass=ABCMeta):
         # Iterate over all states and run their remove call
         for state_instance in self._states.values():
             state_instance.remove()
+        self._emitters.clear()
 
     def _post_load(self):
         # Run super first
@@ -479,26 +500,36 @@ class USDObject(EntityPrim, Registerable, metaclass=ABCMeta):
             self.solver_position_iteration_count = m.DEFAULT_SOLVER_POSITION_ITERATIONS
             self.solver_velocity_iteration_count = m.DEFAULT_SOLVER_VELOCITY_ITERATIONS
 
-        # Add link materials if specified
-        if self._link_physics_materials is not None:
-            for link_name, material_info in self._link_physics_materials.items():
-                # We will permute the link materials dict in place to now point to the created material
-                mat_name = f"{link_name}_physics_mat"
-                physics_mat = lazy.isaacsim.core.api.materials.physics_material.PhysicsMaterial(
-                    prim_path=f"{self.prim_path}/Looks/{mat_name}",
-                    name=mat_name,
-                    **material_info,
-                )
-                for msh in self.links[link_name].collision_meshes.values():
-                    msh.apply_physics_material(physics_mat)
-                self._link_physics_materials[link_name] = physics_mat
+        if self._link_physics_materials:
+            self._bind_link_physics_materials()
 
         # Add semantics
-        add_semantic_label(prim=self._prim, label=self.category)
+        add_semantic_label(prim=self.prim, label=self.category)
 
         # Prepare the object states
         self._states = {}
         self.prepare_object_states()
+
+    def _bind_link_physics_materials(self):
+        """Keep runtime material handles separate from the arguments saved for scene restore."""
+        material_type = (
+            lazy.isaacsim.core.api.materials.physics_material.PhysicsMaterial
+            if gm.RENDER_BACKEND == "kit"
+            else PhysicsMaterial
+        )
+        bound_materials = {}
+        for link_name, material_info in self._link_physics_materials.items():
+            mat_name = f"{link_name}_physics_mat"
+            with og.require_simulator().editing_usd():
+                physics_mat = material_type(
+                    prim_path=f"{self.prim_path}/Looks/{mat_name}",
+                    name=mat_name,
+                    **material_info,
+                )
+            for mesh in self._require_links()[link_name].geometry(visual=False):
+                set_mesh_physics_material(mesh, physics_mat)
+            bound_materials[link_name] = physics_mat
+        self._link_physics_materials = bound_materials
 
     def _initialize(self):
         # Run super first
@@ -758,9 +789,8 @@ class USDObject(EntityPrim, Registerable, metaclass=ABCMeta):
         with og.sim.editing_usd():
             lazy.pxr.UsdGeom.Sphere.Define(og.sim.stage, dummy_mesh_path)
         relative_dummy_mesh_path = absolute_prim_path_to_scene_relative(self._scene, dummy_mesh_path)
-        mesh = GeomPrim(relative_prim_path=relative_dummy_mesh_path, name=f"{self.name}_emitter")
-        mesh.load(self._scene)
-        mesh.visible = False
+        mesh = import_frame(self._scene, relative_dummy_mesh_path, f"{self.name}_emitter", geometry=True)
+        set_prim_visibility(mesh.prim, False)
 
         flowEmitter_prim_path = f"{mesh.prim_path}/{emitter_config['name']}"
         flowSimulate_prim_path = f"{mesh.prim_path}/flowSimulate"
@@ -781,7 +811,7 @@ class USDObject(EntityPrim, Registerable, metaclass=ABCMeta):
             colormap = stage.DefinePrim(flowOffscreen_prim_path + "/colormap", "FlowRayMarchColormapParams")
 
             self._emitters[emitter_type] = {
-                "emitter": emitter,
+                "name": emitter_config["name"],
                 "mesh": mesh,
                 "link": link,
                 "canonical_pose": mesh.get_position_orientation(),
@@ -871,14 +901,26 @@ class USDObject(EntityPrim, Registerable, metaclass=ABCMeta):
         """
         if emitter_type not in self._emitters:
             return
-        # If we're running fabric and the value is active, we need to manually update the pose in the USD
-        # to ensure the rendering is updated properly at the correct pose
-        # TODO(#2082): Verify if this is still needed.
+        info = self._emitters[emitter_type]
+        mesh = info["mesh"]
+        revision = None
         if value:
+            # An active effect must follow the link every step, including under Fabric.
             self._sync_emitter_mesh_on_usd(emitter_type=emitter_type)
-        if value != self._emitters[emitter_type]["emitter"].GetAttribute("enabled").Get():
+        elif isinstance(mesh, AuthoredFrame):
+            # Many objects never emit. Recheck the authored flag after any stage
+            # change, including edits made outside this object and scene restores.
+            revision = og.require_simulator().usd_revision
+            if revision is not None and info.get("disabled_at") == revision:
+                mesh._current_stage()
+                return
+
+        enabled = mesh.prim.GetChild(info["name"]).GetAttribute("enabled")
+        if value != enabled.Get():
             with og.sim.editing_usd():
-                self._emitters[emitter_type]["emitter"].GetAttribute("enabled").Set(value)
+                enabled.Set(value)
+        elif revision is not None:
+            info["disabled_at"] = revision
 
     def _sync_emitter_mesh_on_usd(self, emitter_type):
         """
@@ -895,7 +937,7 @@ class USDObject(EntityPrim, Registerable, metaclass=ABCMeta):
         # TODO(#2082): Verify if this is still needed.
         # Actually set the local pose now.
         position = lazy.pxr.Gf.Vec3d(*position.tolist())
-        mesh.set_attribute("xformOp:translate", position)
+        set_prim_attribute(mesh.prim, "xformOp:translate", position)
         orientation = orientation[[3, 0, 1, 2]].tolist()
         xform_op = mesh.prim.GetAttribute("xformOp:orient")
         if xform_op.GetTypeName() == "quatf":
@@ -1003,7 +1045,7 @@ class USDObject(EntityPrim, Registerable, metaclass=ABCMeta):
         """
         mass = 0.0
         for link in self._links.values():
-            if isinstance(link, RigidDynamicPrim):
+            if isinstance(link, DynamicBodyAPI):
                 mass += link.mass
 
         return mass
