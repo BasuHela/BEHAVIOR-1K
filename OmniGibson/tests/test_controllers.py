@@ -1,10 +1,45 @@
+from types import SimpleNamespace
+
 import numpy as np
+import pytest
 import torch as th
 
 import omnigibson as og
 import omnigibson.utils.transform_utils as T
 from omnigibson.controllers import ControllerView
 from omnigibson.macros import gm
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_unbounded_commands_use_controller_device(monkeypatch, backend):
+    from omnigibson.controllers import controller_view
+    from omnigibson.robots.robot import Robot
+    from omnigibson.utils.backend_utils import _ComputeNumpyBackend, _ComputeTorchBackend
+
+    cb = _ComputeNumpyBackend if backend == "numpy" else _ComputeTorchBackend
+    monkeypatch.setattr(controller_view, "cb", cb)
+    sim = SimpleNamespace(device="cpu")
+    monkeypatch.setattr(og, "sim", sim)
+    groups = {
+        "gripper": SimpleNamespace(command_input_limits=None, command_dim=2),
+        "arm": SimpleNamespace(command_input_limits=(cb.array([-0.5]), cb.array([0.75])), command_dim=1),
+    }
+    monkeypatch.setattr(ControllerView, "_controller_groups", groups)
+    robot = object.__new__(Robot)
+    robot._controllers = {name: (name, 0) for name in groups}
+    assert ControllerView.get_command_input_limits("gripper") is None
+    space = robot._create_continuous_action_space()
+    np.testing.assert_array_equal(space.low, [-np.inf, -np.inf, -0.5])
+    np.testing.assert_array_equal(space.high, [np.inf, np.inf, 0.75])
+    assert space.dtype == np.float32
+
+    # A meta tensor checks device placement without a CUDA driver.
+    sim.device = "meta"
+    limits = ControllerView.get_command_input_limits("gripper", include_unbounded=True)
+    assert limits is not None
+    for tensor in limits:
+        assert tensor.shape == (2,)
+        assert tensor.device.type == ("cpu" if backend == "numpy" else "meta")
 
 
 # -------------------- Helper Functions --------------------
