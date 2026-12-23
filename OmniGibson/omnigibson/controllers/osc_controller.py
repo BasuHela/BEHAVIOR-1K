@@ -472,13 +472,8 @@ class OperationalSpaceController(ManipulationController):
             self.routing_path, estimate=True
         )[rows]  # (N, 3)
 
-        # Batched angular velocity error
-        ee_ang_vel_err_all = cb.T.quat2axisangle(
-            cb.T.quat_multiply(
-                cb.T.axisangle2quat(-ee_ang_vel_all),
-                cb.T.axisangle2quat(base_ang_vel_all),
-            )
-        )  # (N, 3)
+        # Batched angular velocity error. Unlike orientations, angular velocities in the same frame simply subtract
+        ee_ang_vel_err_all = base_ang_vel_all - ee_ang_vel_all  # (N, 3)
 
         # Add leading dim (1, *) — broadcasts over N in the batch solver
         kp_batch = cb.view(kp, (1, -1))

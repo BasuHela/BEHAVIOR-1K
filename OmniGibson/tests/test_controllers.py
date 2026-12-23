@@ -1,10 +1,17 @@
+from types import SimpleNamespace
+
 import numpy as np
+import pytest
 import torch as th
+from scipy.spatial.transform import Rotation as R
 
 import omnigibson as og
 import omnigibson.utils.transform_utils as T
-from omnigibson.controllers import ControllerView
+from omnigibson.controllers import ControllerView, OperationalSpaceController
 from omnigibson.macros import gm
+from omnigibson.utils.backend_utils import _compute_backend as cb
+from omnigibson.utils.backend_utils import _ComputeNumpyBackend, _ComputeTorchBackend
+from omnigibson.utils.usd_utils import ControllableObjectViewAPI
 
 
 # -------------------- Helper Functions --------------------
@@ -593,3 +600,61 @@ def test_mixed_models_no_cross_group_contamination():
     assert ctrl_franka.n_members == 1
 
     og.clear()
+
+
+@pytest.mark.parametrize("backend", [_ComputeNumpyBackend, _ComputeTorchBackend])
+def test_osc_angular_damping(monkeypatch, backend):
+    # The controller reads its state from the stubs below, so this test does not launch the simulator
+    monkeypatch.setattr(og, "sim", SimpleNamespace(device="cpu"))
+    for name, fcn in vars(backend).items():
+        if not name.startswith("__"):
+            monkeypatch.setattr(cb, name, fcn, raising=False)
+
+    # EEF and base angular velocities (rad/s) in the base frame
+    ee_ang_vel = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 4.0], [2.5, 2.5, 0.0], [1.0, 0.0, 1.0], [0.3, -0.5, 0.8]])
+    base_ang_vel = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.3, -0.5, 0.8]])
+    n = len(ee_ang_vel)
+
+    # Unit mass at every joint, and joint i moves the EEF along axis i of its 6D pose
+    zeros, eye = cb.zeros((n, 6)), cb.array(np.tile(np.eye(6), (n, 1, 1)))
+    stubs = dict(
+        get_member_view_indices=list(range(n)),
+        get_link_index=1,
+        get_all_joint_positions=zeros,
+        get_all_joint_velocities=zeros,
+        get_all_generalized_mass_matrices=eye,
+        get_all_relative_jacobians=eye[:, None],
+        get_all_link_relative_position_orientation=(zeros[:, :3], cb.array(np.tile([0.0, 0.0, 0.0, 1.0], (n, 1)))),
+        get_all_link_relative_linear_velocity=zeros[:, :3],
+        get_all_link_relative_angular_velocity=cb.array(ee_ang_vel),
+        get_all_relative_linear_velocity=zeros[:, :3],
+        get_all_relative_angular_velocity=cb.array(base_ang_vel),
+    )
+    for name, value in stubs.items():
+        monkeypatch.setattr(ControllableObjectViewAPI, name, lambda *args, value=value, **kwargs: value)
+
+    limits = (th.full((6,), -1000.0), th.full((6,), 1000.0))
+    controller = OperationalSpaceController(
+        control_freq=60,
+        reset_joint_pos=th.zeros(6),
+        control_limits=dict(effort=limits, has_limit=[True] * 6),
+        dof_idx=th.arange(6),
+        kp=100.0,
+        use_cc_compensation=False,
+        link_name="eef",
+    )
+    for i in range(n):
+        controller.add_member(f"/World/scene_{i}/controllable__arm__robot{i}")
+
+    # The EEF is at its goal, so the torque only damps its motion relative to the base
+    goals = dict(target_pos=zeros[:, :3], target_ori_mat=cb.array(np.tile(np.eye(3), (n, 1, 1))))
+    torque = np.asarray(controller.compute_control(goals))
+
+    def eef_in_base(t):
+        return R.from_rotvec(base_ang_vel * t).inv() * R.from_rotvec(ee_ang_vel * t)
+
+    dt = 1e-4
+    relative_ang_vel = (eef_in_base(dt) * eef_in_base(-dt).inv()).as_rotvec() / (2 * dt)
+    damping = 2 * np.sqrt(100.0)
+    np.testing.assert_allclose(torque[:, :3], 0.0, atol=1e-3)
+    np.testing.assert_allclose(torque[:, 3:], -damping * relative_ang_vel, atol=1e-3)
